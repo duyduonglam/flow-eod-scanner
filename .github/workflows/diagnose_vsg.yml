@@ -1,0 +1,48 @@
+name: Diagnose VSG price history
+on:
+  push:
+    branches:
+      - diagnose-vsg-history-20261227
+    paths:
+      - .github/workflows/diagnose_vsg.yml
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e apps/scanner
+      - name: Identify invalid FireAnt records
+        run: |
+          python - <<'PY'
+          from datetime import date
+          from math import isfinite
+          from flow_scanner.data.providers.fireant import FireAntProvider
+          from flow_scanner.data.validator import validate_price_record
+
+          start, end = date(2025, 8, 12), date(2026, 12, 25)
+          rows = FireAntProvider().fetch_daily_prices('VSG', start, end)
+          seen = set()
+          errors = []
+          for row in rows:
+              reason = []
+              valid, detail = validate_price_record(row)
+              if not valid: reason.append(detail)
+              if row.symbol != 'VSG': reason.append('symbol')
+              if row.source.lower() != 'fireant': reason.append('source')
+              if not start <= row.market_date <= end: reason.append('outside range')
+              if row.market_date in seen: reason.append('duplicate date')
+              values = (row.open, row.high, row.low, row.close, row.volume, row.adj_ratio)
+              if not all(isfinite(v) for v in values): reason.append('non-finite')
+              if row.adj_ratio <= 0: reason.append('adjustment')
+              seen.add(row.market_date)
+              if reason:
+                  errors.append((str(row.market_date), reason, values))
+          print('row_count:', len(rows), 'invalid_count:', len(errors))
+          for error in errors[:30]: print('INVALID:', error)
+          PY
