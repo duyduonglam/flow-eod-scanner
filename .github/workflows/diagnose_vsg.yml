@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -e apps/scanner
+      - run: pip install -e apps/scanner vnstock
       - name: Identify invalid FireAnt records
         run: |
           python - <<'PY'
@@ -45,4 +45,11 @@ jobs:
                   errors.append((str(row.market_date), reason, values))
           print('row_count:', len(rows), 'invalid_count:', len(errors))
           for error in errors[:30]: print('INVALID:', error)
+          from flow_scanner.data.providers.vnstock import VnStockProvider
+          for source in ('VCI', 'KBS', 'TCBS'):
+              try:
+                  alt = VnStockProvider(source=source, history_bars=300).fetch_daily_prices('VSG', date(2026,12,1), end)
+                  print('FALLBACK', source, [(str(x.market_date), x.open, x.high, x.low, x.close, x.volume) for x in alt if x.market_date == date(2026,12,14)])
+              except Exception as exc:
+                  print('FALLBACK_ERROR', source, type(exc).__name__, str(exc)[:180])
           PY
