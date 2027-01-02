@@ -35,7 +35,7 @@ jobs:
           REQUESTED_MARKET_DATE: ${{ github.event.inputs.market_date }}
           TZ: Asia/Ho_Chi_Minh
         run: |
-          SCAN_ARGS=(--max-lookback-days 1 --retry-sleep-seconds 0 --max-rate-limit-retries 0)
+          SCAN_ARGS=(--max-lookback-days 0 --retry-sleep-seconds 65 --max-rate-limit-retries 2)
           if [ -n "$REQUESTED_MARKET_DATE" ]; then
             SCAN_ARGS=(--date "$REQUESTED_MARKET_DATE" "${SCAN_ARGS[@]}")
           fi

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from flow_scanner.data.providers.factory import build_provider_chain
 from flow_scanner.data.repository import SupabaseRepository
@@ -13,6 +13,7 @@ from flow_scanner.foreign_flow import fetch_foreign_flow
 from flow_scanner.pipeline import PipelineError, run_eod_pipeline
 from flow_scanner.data.history_cache import CachedPriceProvider
 from flow_scanner.flow.early_discovery import EFFECTIVE_DATE
+from flow_scanner.market_calendar import VIETNAM, eligible_symbols, session_status
 
 MIN_SYMBOLS_FOR_MARKET_SCAN = 0
 
@@ -24,7 +25,7 @@ def _env(name: str) -> str:
     return value
 
 
-def _load_symbols(repo: SupabaseRepository, allow_empty: bool = False) -> tuple[list[str], dict[str, int]]:
+def _load_symbols(repo: SupabaseRepository, allow_empty: bool = False, market_date: date | None = None) -> tuple[list[str], dict[str, int]]:
     active_symbols = repo.list_active_symbols()
     symbol_ids = {
         str(item["symbol"]).upper(): int(item["id"])
@@ -33,7 +34,8 @@ def _load_symbols(repo: SupabaseRepository, allow_empty: bool = False) -> tuple[
     }
     if not symbol_ids and not allow_empty:
         raise SystemExit("No active stock symbols found in Supabase.")
-    return list(symbol_ids.keys()), symbol_ids
+    eligible, _ = eligible_symbols(active_symbols, market_date)
+    return [s for s in eligible if s in symbol_ids], symbol_ids
 
 
 def _refresh_symbol_universe(repo: SupabaseRepository, providers: list[object]) -> int:
@@ -83,27 +85,30 @@ def _run_with_fallback(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run FLOW EOD scanner and upsert Supabase results.")
-    parser.add_argument("--date", default=date.today().isoformat(), help="Requested market date in YYYY-MM-DD format.")
+    parser.add_argument("--date", default=datetime.now(VIETNAM).date().isoformat(), help="Requested market date in YYYY-MM-DD format.")
     parser.add_argument("--limit", type=int, default=10, help="Maximum ranked rows to publish.")
-    parser.add_argument("--max-lookback-days", type=int, default=1, help="Fallback window for holidays or delayed data.")
+    parser.add_argument("--max-lookback-days", type=int, default=0, help="Exact date by default; legacy argument retained for compatibility.")
     parser.add_argument("--retry-sleep-seconds", type=float, default=65.0, help="Seconds to wait before retrying a provider rate limit.")
     parser.add_argument("--max-rate-limit-retries", type=int, default=2, help="Provider rate-limit retries per symbol/date.")
     parser.add_argument("--min-symbols", type=int, default=MIN_SYMBOLS_FOR_MARKET_SCAN, help="Refresh the market universe when Supabase has fewer active symbols. Default keeps the configured Supabase universe to avoid free-provider rate limits.")
     parser.add_argument("--experimental-history", action="store_true", help="Explicitly enable durable history and the current experimental screen for an authorized historical session.")
     args = parser.parse_args()
     requested_date = date.fromisoformat(args.date)
-    if requested_date.weekday() >= 5:
-        print(json.dumps({"status": "NO_NEW_TRADING_SESSION", "requested_date": args.date}))
+    readiness = session_status(requested_date)
+    if readiness != "READY":
+        print(json.dumps({"status": readiness, "requested_date": args.date}))
+        if readiness == "NOT_READY":
+            raise SystemExit(3)
         return
 
     repo = SupabaseRepository(_env("SUPABASE_URL"), _env("SUPABASE_SERVICE_ROLE_KEY"))
     providers = build_provider_chain()
-    symbols, symbol_ids = _load_symbols(repo, allow_empty=True)
+    symbols, symbol_ids = _load_symbols(repo, allow_empty=True, market_date=requested_date)
     refreshed_symbols = 0
     if len(symbols) < args.min_symbols:
         refreshed_symbols = _refresh_symbol_universe(repo, providers)
         if refreshed_symbols:
-            symbols, symbol_ids = _load_symbols(repo)
+            symbols, symbol_ids = _load_symbols(repo, market_date=requested_date)
     if not symbols:
         raise SystemExit("No active stock symbols found after attempting universe refresh.")
     cache = None
@@ -116,12 +121,11 @@ def main() -> None:
         cache_ids = {**symbol_ids, **repo.history_symbol_ids()}
         cache = CachedPriceProvider(providers[0], repo, cache_ids)
         providers = [cache, *providers[1:]]
-        repo.start_early_run(args.date)
     result = _run_with_fallback(
         date.fromisoformat(args.date),
         symbols,
         providers,
-        args.max_lookback_days,
+        0,  # never publish another date as the requested EOD session
         args.retry_sleep_seconds,
         args.max_rate_limit_retries,
     )
@@ -129,6 +133,18 @@ def main() -> None:
         raise SystemExit("History cache did not complete; refusing publication")
     market_date = str(result["market_date"])
     rows = list(result["rows"])
+    if market_date != args.date:
+        raise SystemExit("Refusing to publish a different market date")
+    if feature_active:
+        repo.start_early_run(market_date)
+    if result.get("market_regime"):
+        note = f" FireAnt: {result['scanned']}/{len(symbols)} mã đủ lịch sử (>=90% kiểm tra độ phủ)."
+        suspended_count = len(symbol_ids) - len(symbols)
+        if suspended_count:
+            note += f" Tạm ngừng chuyển sàn HNX: {suspended_count} mã theo VNX."
+        if result.get("conflicts"):
+            note += " Cách ly dữ liệu: " + ", ".join(x['symbol'] for x in result['conflicts']) + "."
+        result["market_regime"]["exclusion_notes"] += note
 
     news_items: list[dict] = []
     news_status = "NO_NEWS"
@@ -177,7 +193,7 @@ def main() -> None:
     early_rows = []
     if feature_active and market_date == args.date:
         early_rows = build_early_result_payload(result.get("early_rows", []), rows, symbol_ids, market_date)
-        repo.publish_early_rows(market_date, early_rows, cache.stats)
+        repo.publish_early_rows(market_date, early_rows, {**cache.stats, "valid_histories": result["scanned"], "eligible_symbols": len(symbols), "quarantined": cache.quarantined, "source": "FireAnt"})
 
     print(json.dumps({
         "status": "OK",
@@ -185,6 +201,8 @@ def main() -> None:
         "market_date": market_date,
         "scanned": result.get("scanned", 0),
         "active_symbols": len(symbols),
+        "configured_active_symbols": len(symbol_ids),
+        "temporarily_suspended_symbols": len(symbol_ids)-len(symbols),
         "refreshed_symbols": refreshed_symbols,
         "published": len(scan_rows),
         "early_published": len(early_rows),

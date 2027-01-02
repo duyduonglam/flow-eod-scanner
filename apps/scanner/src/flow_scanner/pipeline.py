@@ -9,7 +9,7 @@ from flow_scanner.data.validator import resolve_price
 from flow_scanner.flow.market_regime import classify_market_mode
 from flow_scanner.main import scan_universe
 from flow_scanner.flow.early_discovery import classify_early
-from flow_scanner.data.history_cache import HistoryCacheError
+from flow_scanner.data.history_cache import HistoryCacheError, InvalidHistoryError
 
 class PipelineError(RuntimeError): pass
 class ProviderRateLimitError(RuntimeError): pass
@@ -176,21 +176,26 @@ def run_eod_pipeline(
     histories: dict[str, list[OHLCVRecord]] = {}
     conflicts: list[dict] = []
     def fetch_symbol(symbol):
-        return _fetch_first_history(
-            providers,
-            symbol,
-            start,
-            market_date,
-            retry_sleep_seconds=retry_sleep_seconds,
-            max_rate_limit_retries=max_rate_limit_retries,
-            primary_only=primary_only,
-        )
+        try:
+            return _fetch_first_history(
+                providers,
+                symbol,
+                start,
+                market_date,
+                retry_sleep_seconds=retry_sleep_seconds,
+                max_rate_limit_retries=max_rate_limit_retries,
+                primary_only=primary_only,
+            ), None
+        except InvalidHistoryError as exc:
+            return [], {'symbol': symbol, 'reason': str(exc), 'type': 'QUARANTINED_INVALID_HISTORY'}
     if history_workers > 1:
         with ThreadPoolExecutor(max_workers=min(history_workers, 4)) as executor:
             candidate_histories = list(executor.map(fetch_symbol, symbols))
     else:
         candidate_histories = [fetch_symbol(symbol) for symbol in symbols]
-    for symbol, candidates in zip(symbols, candidate_histories):
+    for symbol, (candidates, conflict) in zip(symbols, candidate_histories):
+        if conflict:
+            conflicts.append(conflict)
         if not candidates:
             continue
         primary = candidates[0][1]

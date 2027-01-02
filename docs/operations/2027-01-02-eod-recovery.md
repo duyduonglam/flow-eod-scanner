@@ -1,0 +1,25 @@
+# VNSUPERSTOCK EOD recovery — 2027-01-02
+
+Scope: GitHub `duyduonglam/flow-eod-scanner` → own Supabase project `cyyffkziqiefrxmbdmyr` → https://vnsuperstock.vercel.app/. Never point this scanner or its credentials at the ChatGPT Sites VNSTOCK project. Scoring stays `volume-mcdx-flow-v1` (25/20/20/15/20); 260 bars, >=20B ADV20, >=5B current value, score >=75, top 10, and >=90% eligible stock history gate remain unchanged. Experimental early screen stays `early-dema-bb-rs-ichi-v2`.
+
+Evidence:
+- The live API served 2026-12-11, 1666.58, with zero ranked candidates, but the DB regime was written at 02:25 UTC (09:25 Vietnam) before close. The late historical FireAnt and independent VNSignal closing index are 1660.10. The 2 December regime was also before close.
+- GitHub run 49475353185 stopped on VSG invalid history. The two official FireAnt HTTP endpoints returned VSG 14 December open/high/low 1.5, close 1.3, volume 0, which violates the OHLC contract. VNSignal reported close 1.5 with 0 traded volume. Do not coerce; quarantine the entire symbol in any score window including the invalid quote; report symbol/date/reason. Full-market replay found 39 such rows/symbols that day. Index errors, write failures and below-90% coverage remain fatal.
+- GitHub run 53003672625 on 31 Dec failed during FireAnt anonymous authentication with a connection reset. RESTv2 and the original API both respond from the recovery environment. Use RESTv2 with one bounded retry through the other official FireAnt endpoint only for transport resets/timeouts, never disable TLS, never switch on credential denial or bypass rate limits.
+- VNX confirmed all 299 HNX listed stocks were suspended 24–25 December and moved to HOSE 28 December: https://vnx.vn/vi/thong-tin-tu-sgdck/VNX_QLHD/10005622. Only those two sessions use the adjusted eligible denominator; no fake HNX bars. The transfer cohort is retained across future exchange-label changes. Each symbol keeps its stable ID.
+- Current-day publication requires Vietnam-local time >=16:00, and a fresh exact-date provider bar, rather than a stale cached intraday bar. No write on weekends/known holidays or wrong date. CLI refuses lookback publication. Backfill must use the requested date. A zero qualified candidate count may be published only when full coverage passes.
+- Daily/early score inputs and pricing outputs remain distinct from the Sites project. Exact-date independent benchmark/candidate price checks are recorded separately; data quality conflicts are disclosed instead of inventing historical observations or headlines.
+
+Tests: all scanner tests, unified score verification and JS score tests must pass before updating main. Use the existing GitHub Actions daily/backfill workflow. Check latest and specific-date API and DB counts, not just a green workflow (a holiday skip is not a trading-session update).
+
+## Recovery replay evidence
+
+Fetched 1,524 active stocks plus VNINDEX from the official FireAnt REST API in one bounded, 500-day-window acquisition, final historical dates only, no acquisition error. Replayed 19 December sessions: 01,02,04,10,11,14–18,21–25,28–31. Prior good sessions 03,07,08,09 were preserved. All 19 passed the configured 90% gate, all 19 benchmark closes matched exact-date second-source VNSignal/CafeF, and all 107 distinct session×candidate checks across main and early results matched exact-date CafeF closes. 103 total-volume checks agreed exactly; four documented vendor discrepancies:
+- FRT 04/12: 1,324,600 FireAnt vs 1,324,400 CafeF, both matched volume 1,195,300, difference in put-through.
+- MSB 01/12: 30,950,000 FireAnt vs 28,210,000 CafeF; both matched 8,898,000, put-through differs. Retain FireAnt canonical total, flag independent volume not reconciled (no fabricated correction).
+- MSB 17/12: 27,027,403 vs 27,027,400, matched volume 5,404,400 agrees.
+- NVB 04/12: 2,597,619 vs 2,592,519; FireAnt matched volume 1,987,600 agrees with VNSignal, CafeF 1,982,500.
+
+FireAnt totalVolume equals dealVolume + putthroughVolume in all four exceptions. No claim of full independent volume certification. 39 stocks with malformed 14 December bars are quarantined (not adjusted), including VSG; 31 Dec coverage 1,445/1,524 (94.82%), benchmark 1,579.95, four main candidates (VGR 82.7, KLB 80.7, NAF 77.7, MSB 77.7), five independent early candidates. 24/25 December 299 suspended stocks excluded from coverage denominator: 1,146/1,225 validated. Fresh acquisition hash: `483c579182033ef04cc8212ed4c56e8451454718775dccc11b8471594cb97783`. These figures are recomputed from the GitHub formula, not Sites.
+
+All 299 transferred HNX tickers had zero-volume provider placeholders on each official non-trading day, 24/25 December. These are not daily trading bars and must be excluded from post-transfer indicator histories as well as the same-date eligible universe. Existing raw placeholders are retained as SUSPENDED, not VALID. Replayed 28–31 December with the two placeholders excluded; main candidates and 31 Dec early count remained unchanged, 29 Dec early count is 2 (not 3).

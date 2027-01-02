@@ -5,9 +5,15 @@ from copy import copy
 from threading import local, Lock
 import requests
 from flow_scanner.data.validator import validate_price_record
+from flow_scanner.market_calendar import HNX_TRANSFER_COHORT, HNX_TRANSFER_SUSPENSION
 
 
 class HistoryCacheError(RuntimeError):
+    pass
+
+
+class InvalidHistoryError(HistoryCacheError):
+    """Source row failed validation; quarantine this entire stock, never repair by guessing."""
     pass
 
 
@@ -23,6 +29,7 @@ class CachedPriceProvider:
         self.states = repo.list_history_states()
         self.stats = {'bootstrap_symbols': 0, 'incremental_symbols': 0, 'saved_bars': 0, 'revised_bars': 0}
         self.errors = []
+        self.quarantined = []
         self._local = local()
         self._lock = Lock()
 
@@ -52,6 +59,10 @@ class CachedPriceProvider:
             state = self.states.get(symbol_id)
             cache_start = min(start_date, date.fromisoformat(state["range_start"])) if state else start_date
             cached = repo.read_price_history(symbol_id, cache_start, end_date) if state else []
+            # Historic non-trading placeholders could already have been cached.
+            # The official suspension cohort is stable even after exchange mapping changes.
+            if symbol in HNX_TRANSFER_COHORT:
+                cached = [r for r in cached if r.market_date not in HNX_TRANSFER_SUSPENSION]
             reusable = (
                 state is not None and state['range_start'] <= start_date.isoformat()
                 and state['checked_through'] <= end_date.isoformat()
@@ -86,20 +97,49 @@ class CachedPriceProvider:
                 self.stats['incremental_symbols' if reusable else 'bootstrap_symbols'] += 1
                 self.stats['saved_bars'] += len(changed)
                 self.stats['revised_bars'] += len(revisions)
+            # A previously cached intraday bar is not proof that the target date
+            # was present in the current provider response. Retain raw history but
+            # do not return the absent target bar to the scoring engine.
+            if not any(r.market_date == end_date for r in fresh):
+                return [r for r in combined if r.market_date != end_date]
             return combined
+        except InvalidHistoryError as exc:
+            with self._lock:
+                self.quarantined.append({'symbol': symbol, 'reason': str(exc)})
+            raise
         except Exception as exc:
             self.errors.append({'symbol': symbol, 'error': type(exc).__name__})
             raise HistoryCacheError(f'History cache failed for {symbol}: {type(exc).__name__}') from exc
 
     def _fetch(self, provider, symbol, start, end):
         rows = provider.fetch_daily_prices(symbol, start, end)
-        dates = set()
-        for row in rows:
-            numeric = (row.open, row.high, row.low, row.close, row.volume, row.adj_ratio)
-            if (row.symbol != symbol or row.source.lower() != 'fireant'
-                or not start <= row.market_date <= end or row.market_date in dates
-                or not all(isfinite(v) for v in numeric) or row.adj_ratio <= 0
-                or not validate_price_record(row)[0]):
-                raise HistoryCacheError(f'Invalid FireAnt history for {symbol}')
-            dates.add(row.market_date)
-        return rows
+        return validate_fireant_history(symbol, start, end, rows)
+
+
+def validate_fireant_history(symbol, start, end, rows):
+    """No invalid bars are coerced, dropped silently, or written to the cache."""
+    dates = set()
+    validated = []
+    for row in rows:
+        numeric = (row.open, row.high, row.low, row.close, row.volume, row.adj_ratio)
+        reason = None
+        if row.symbol != symbol or row.source.lower() != 'fireant':
+            reason = 'symbol/source mismatch'
+        elif not start <= row.market_date <= end or row.market_date in dates:
+            reason = 'out-of-range/duplicate date'
+        elif symbol in HNX_TRANSFER_COHORT and row.market_date in HNX_TRANSFER_SUSPENSION:
+            if row.volume == 0:
+                dates.add(row.market_date)
+                continue  # published zero-volume quote on an official non-trading day
+            reason = 'unexpected nonzero volume on official HNX suspension date'
+        elif not all(isfinite(v) for v in numeric) or row.adj_ratio <= 0:
+            reason = 'nonfinite numeric value or invalid adjustment'
+        else:
+            valid, reason = validate_price_record(row)
+            if valid:
+                reason = None
+        if reason:
+            raise InvalidHistoryError(f'Invalid FireAnt history for {symbol}, {row.market_date}: {reason}')
+        dates.add(row.market_date)
+        validated.append(row)
+    return validated

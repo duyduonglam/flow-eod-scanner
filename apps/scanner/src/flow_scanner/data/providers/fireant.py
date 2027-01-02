@@ -2,6 +2,8 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 import requests
+
+FIREANT_ENDPOINTS = ('https://api.fireant.vn', 'https://restv2.fireant.vn')
 from flow_scanner.domain.models import OHLCVRecord
 
 class FireAntProvider:
@@ -42,6 +44,19 @@ class FireAntProvider:
         self._authenticated = True
 
     def fetch_daily_prices(self, symbol: str, start_date: date, end_date: date) -> list[OHLCVRecord]:
+        # Retry only a transient transport failure through the alternate official
+        # FireAnt endpoint. Never disable TLS checks, retry an auth denial, or mix pages.
+        try:
+            return self._fetch_daily_prices_once(symbol, start_date, end_date)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if isinstance(exc, requests.exceptions.SSLError) or self.base_url not in FIREANT_ENDPOINTS:
+                raise
+            self.base_url = next(url for url in FIREANT_ENDPOINTS if url != self.base_url)
+            self._authenticated = False
+            self.session.headers.pop('Authorization', None)
+            return self._fetch_daily_prices_once(symbol, start_date, end_date)
+
+    def _fetch_daily_prices_once(self, symbol: str, start_date: date, end_date: date) -> list[OHLCVRecord]:
         self._authenticate()
         url = f'{self.base_url}/symbols/{symbol}/historical-quotes'
         rows: list[dict[str, Any]] = []

@@ -88,8 +88,8 @@ jobs:
               --date "$market_date" \
               --limit "$LIMIT" \
               --max-lookback-days 0 \
-              --retry-sleep-seconds 0 \
-              --max-rate-limit-retries 0 "${EXPERIMENT_ARGS[@]}"; then
+              --retry-sleep-seconds 65 \
+              --max-rate-limit-retries 2 "${EXPERIMENT_ARGS[@]}"; then
               echo "- $market_date: OK" >> "$GITHUB_STEP_SUMMARY"
             else
               failed=$((failed + 1))
